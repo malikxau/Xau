@@ -1,0 +1,510 @@
+"""
+=============================================================
+  TELEGRAM FOREX SIGNAL BOT
+  Strategy: SMC + ICT + RSI Mean Reversion
+  Deploy on: Railway / Render / VPS (Linux)
+  NO MetaTrader needed — uses free Yahoo Finance data
+=============================================================
+
+SETUP:
+  1. pip install -r requirements.txt
+  2. Set environment variables (or edit the CONFIG section below)
+  3. python bot.py
+
+GET BOT TOKEN:
+  Telegram → search @BotFather → /newbot → copy token
+
+GET YOUR CHAT ID:
+  Telegram → search @userinfobot → /start → copy ID
+=============================================================
+"""
+
+import os, asyncio, logging, time, threading
+from datetime import datetime, timezone
+import numpy as np
+import pandas as pd
+import yfinance as yf
+from telegram import (
+    Bot, Update, InlineKeyboardButton, InlineKeyboardMarkup
+)
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler, ContextTypes
+)
+
+# ═══════════════════════════════════════════════════════════
+#  ⚙️  CONFIG  —  set these as env vars on Railway/Render
+#                 or just paste your values here for testing
+# ═══════════════════════════════════════════════════════════
+TOKEN       = os.getenv("TELEGRAM_TOKEN", "8768470168:AAEOushCH4TAAwWLPPZfTBec6lWd9fRXfKk")
+CHAT_ID     = os.getenv("CHAT_ID",        "8615801632")
+SCAN_SECS   = int(os.getenv("SCAN_SECS",  "300"))   # scan every 5 min
+
+# ═══════════════════════════════════════════════════════════
+#  📊  PAIRS  (yfinance ticker : display info)
+# ═══════════════════════════════════════════════════════════
+ALL_PAIRS = {
+    # Metals
+    "GC=F":   {"label": "XAUUSD (Gold)",    "emoji": "🥇"},
+    "SI=F":   {"label": "XAGUSD (Silver)",  "emoji": "🥈"},
+    # Majors
+    "EURUSD=X": {"label": "EURUSD",         "emoji": "🇪🇺"},
+    "GBPUSD=X": {"label": "GBPUSD",         "emoji": "🇬🇧"},
+    "USDJPY=X": {"label": "USDJPY",         "emoji": "🇯🇵"},
+    "USDCHF=X": {"label": "USDCHF",         "emoji": "🇨🇭"},
+    "AUDUSD=X": {"label": "AUDUSD",         "emoji": "🇦🇺"},
+    "NZDUSD=X": {"label": "NZDUSD",         "emoji": "🇳🇿"},
+    "USDCAD=X": {"label": "USDCAD",         "emoji": "🇨🇦"},
+    # Crosses
+    "GBPJPY=X": {"label": "GBPJPY",         "emoji": "💷"},
+    "EURJPY=X": {"label": "EURJPY",         "emoji": "💶"},
+    "EURGBP=X": {"label": "EURGBP",         "emoji": "🔀"},
+    # Indices
+    "^DJI":   {"label": "US30 (Dow)",       "emoji": "🏛️"},
+    "^IXIC":  {"label": "NAS100 (Nasdaq)",  "emoji": "💻"},
+    # Crypto
+    "BTC-USD": {"label": "BTCUSD",          "emoji": "₿"},
+    "ETH-USD": {"label": "ETHUSD",          "emoji": "💎"},
+}
+
+# ═══════════════════════════════════════════════════════════
+#  STATE
+# ═══════════════════════════════════════════════════════════
+state = {
+    "active_pairs": list(ALL_PAIRS.keys())[:4],   # default first 4
+    "scanning": False,
+    "last_scan": "Never",
+    "signals_sent": 0,
+    "total_scans": 0,
+}
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+log = logging.getLogger(__name__)
+
+# ═══════════════════════════════════════════════════════════
+#  STRATEGY ENGINE
+# ═══════════════════════════════════════════════════════════
+def fetch_data(ticker: str, period="5d", interval="15m") -> pd.DataFrame | None:
+    try:
+        df = yf.download(ticker, period=period, interval=interval,
+                         progress=False, auto_adjust=True)
+        if df is None or len(df) < 50:
+            return None
+        df.columns = [c.lower() for c in df.columns]
+        return df.dropna()
+    except Exception as e:
+        log.warning(f"Data fetch failed [{ticker}]: {e}")
+        return None
+
+def fetch_htf(ticker: str) -> pd.DataFrame | None:
+    return fetch_data(ticker, period="60d", interval="1d")
+
+def calc_rsi(closes: np.ndarray, period=14) -> np.ndarray:
+    d  = np.diff(closes.astype(float))
+    g  = np.where(d > 0, d, 0.0)
+    l  = np.where(d < 0, -d, 0.0)
+    ag = np.zeros(len(closes))
+    al = np.zeros(len(closes))
+    ag[period] = g[:period].mean()
+    al[period] = l[:period].mean()
+    for i in range(period + 1, len(closes)):
+        ag[i] = (ag[i-1] * (period-1) + g[i-1]) / period
+        al[i] = (al[i-1] * (period-1) + l[i-1]) / period
+    rs  = np.where(al != 0, ag / al, 100.0)
+    rsi = 100 - 100 / (1 + rs)
+    rsi[:period] = 50
+    return rsi
+
+def calc_atr(h, l, c, period=14) -> np.ndarray:
+    tr = np.maximum(h[1:] - l[1:],
+         np.maximum(abs(h[1:] - c[:-1]),
+                    abs(l[1:] - c[:-1])))
+    a = np.zeros(len(c))
+    a[period] = tr[:period].mean()
+    for i in range(period+1, len(c)):
+        a[i] = (a[i-1] * (period-1) + tr[i-1]) / period
+    return a
+
+def market_structure(h, l, lb=10) -> str:
+    sh, sl = [], []
+    for i in range(lb, len(h) - lb):
+        if h[i] == max(h[i-lb:i+lb+1]): sh.append(h[i])
+        if l[i] == min(l[i-lb:i+lb+1]): sl.append(l[i])
+    if len(sh) < 2 or len(sl) < 2:
+        return "ranging"
+    if sh[-1] > sh[-2] and sl[-1] > sl[-2]:
+        return "bullish"
+    if sh[-1] < sh[-2] and sl[-1] < sl[-2]:
+        return "bearish"
+    return "ranging"
+
+def order_blocks(o, h, l, c, lb=8):
+    bull, bear = [], []
+    for i in range(lb, len(c) - 3):
+        if c[i] < o[i] and c[i+1] > o[i+1] and c[i+2] > o[i+2]:
+            bull.append({"h": h[i], "l": l[i]})
+        if c[i] > o[i] and c[i+1] < o[i+1] and c[i+2] < o[i+2]:
+            bear.append({"h": h[i], "l": l[i]})
+    return bull[-3:], bear[-3:]
+
+def fair_value_gaps(h, l):
+    bull, bear = [], []
+    for i in range(1, len(h) - 1):
+        if l[i+1] > h[i-1]:
+            bull.append({"top": l[i+1], "bot": h[i-1]})
+        if h[i+1] < l[i-1]:
+            bear.append({"top": l[i-1], "bot": h[i+1]})
+    return bull[-4:], bear[-4:]
+
+def generate_signal(ticker: str) -> dict | None:
+    ltf = fetch_data(ticker)
+    htf = fetch_htf(ticker)
+    if ltf is None or htf is None or len(ltf) < 60:
+        return None
+
+    c = ltf["close"].values.flatten()
+    h = ltf["high"].values.flatten()
+    l = ltf["low"].values.flatten()
+    o = ltf["open"].values.flatten()
+
+    rsi_arr = calc_rsi(c)
+    atr_arr = calc_atr(h, l, c)
+    cur_rsi = float(rsi_arr[-1])
+    cur_atr = float(atr_arr[-1])
+    price   = float(c[-1])
+
+    struct   = market_structure(
+        htf["high"].values.flatten(),
+        htf["low"].values.flatten(), lb=10
+    )
+
+    bull_ob, bear_ob   = order_blocks(o, h, l, c)
+    bull_fvg, bear_fvg = fair_value_gaps(h, l)
+
+    near_bull_ob  = any(ob["l"] <= price <= ob["h"] * 1.002 for ob in bull_ob)
+    near_bull_fvg = any(f["bot"]  <= price <= f["top"]       for f in bull_fvg)
+    near_bear_ob  = any(ob["l"] * 0.998 <= price <= ob["h"] for ob in bear_ob)
+    near_bear_fvg = any(f["bot"]  <= price <= f["top"]       for f in bear_fvg)
+
+    confluence = []
+
+    # ── BUY SIGNAL ──────────────────────────────────
+    if (struct in ("bullish", "ranging")
+            and cur_rsi < 38
+            and (near_bull_ob or near_bull_fvg)):
+        if near_bull_ob:  confluence.append("Order Block")
+        if near_bull_fvg: confluence.append("FVG")
+        sl = round(price - cur_atr * 1.5, 5)
+        tp = round(price + cur_atr * 3.0, 5)
+        rr = round((tp - price) / (price - sl), 2) if (price - sl) != 0 else 0
+        return {
+            "dir":        "BUY",
+            "ticker":     ticker,
+            "price":      round(price, 5),
+            "sl":         sl,
+            "tp":         tp,
+            "rr":         rr,
+            "rsi":        round(cur_rsi, 1),
+            "atr":        round(cur_atr, 5),
+            "structure":  struct,
+            "confluence": confluence,
+        }
+
+    # ── SELL SIGNAL ─────────────────────────────────
+    if (struct in ("bearish", "ranging")
+            and cur_rsi > 62
+            and (near_bear_ob or near_bear_fvg)):
+        if near_bear_ob:  confluence.append("Order Block")
+        if near_bear_fvg: confluence.append("FVG")
+        sl = round(price + cur_atr * 1.5, 5)
+        tp = round(price - cur_atr * 3.0, 5)
+        rr = round((price - tp) / (sl - price), 2) if (sl - price) != 0 else 0
+        return {
+            "dir":        "SELL",
+            "ticker":     ticker,
+            "price":      round(price, 5),
+            "sl":         sl,
+            "tp":         tp,
+            "rr":         rr,
+            "rsi":        round(cur_rsi, 1),
+            "atr":        round(cur_atr, 5),
+            "structure":  struct,
+            "confluence": confluence,
+        }
+
+    return None
+
+def format_signal(sig: dict) -> str:
+    info   = ALL_PAIRS.get(sig["ticker"], {})
+    emoji  = info.get("emoji", "📊")
+    label  = info.get("label", sig["ticker"])
+    is_buy = sig["dir"] == "BUY"
+    arrow  = "🟢" if is_buy else "🔴"
+    conf   = " + ".join(sig["confluence"]) if sig["confluence"] else "—"
+    now    = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    return (
+        f"{arrow} *{sig['dir']} SIGNAL* {emoji}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"*Pair:*       `{label}`\n"
+        f"*Price:*      `{sig['price']}`\n"
+        f"*Stop Loss:*  `{sig['sl']}`\n"
+        f"*Take Profit:* `{sig['tp']}`\n"
+        f"*R:R Ratio:*  `1 : {sig['rr']}`\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"*RSI:*        `{sig['rsi']}`\n"
+        f"*Structure:*  `{sig['structure'].upper()}`\n"
+        f"*Confluence:* `{conf}`\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🕐 `{now}`\n"
+        f"_SMC · ICT · RSI Strategy_"
+    )
+
+# ═══════════════════════════════════════════════════════════
+#  BACKGROUND SCANNER
+# ═══════════════════════════════════════════════════════════
+_app_ref = None   # holds the Application so scanner can send messages
+
+async def _send(text: str):
+    try:
+        await _app_ref.bot.send_message(
+            chat_id=CHAT_ID,
+            text=text,
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        log.error(f"Send failed: {e}")
+
+def _scanner_thread():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    loop.run_until_complete(_scanner_loop())
+
+async def _scanner_loop():
+    while True:
+        if state["scanning"] and state["active_pairs"]:
+            state["total_scans"] += 1
+            state["last_scan"] = datetime.now().strftime("%H:%M:%S")
+            log.info(f"Scanning {len(state['active_pairs'])} pairs...")
+            found = 0
+            for ticker in state["active_pairs"]:
+                try:
+                    sig = generate_signal(ticker)
+                    if sig:
+                        found += 1
+                        state["signals_sent"] += 1
+                        await _send(format_signal(sig))
+                        await asyncio.sleep(1)
+                except Exception as e:
+                    log.error(f"Scan error [{ticker}]: {e}")
+            if found == 0:
+                log.info("No signals this scan.")
+        await asyncio.sleep(SCAN_SECS)
+
+# ═══════════════════════════════════════════════════════════
+#  TELEGRAM COMMAND HANDLERS
+# ═══════════════════════════════════════════════════════════
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    kb = [
+        [InlineKeyboardButton("▶️ Start Scanning", callback_data="scan_on"),
+         InlineKeyboardButton("⏹ Stop Scanning",  callback_data="scan_off")],
+        [InlineKeyboardButton("🔍 Scan Now",       callback_data="scan_now"),
+         InlineKeyboardButton("📊 Status",         callback_data="status")],
+        [InlineKeyboardButton("⚙️ Choose Pairs",   callback_data="pairs_menu")],
+    ]
+    await update.message.reply_text(
+        "🤖 *FOREX SIGNAL BOT*\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "Strategy: *SMC + ICT + RSI*\n"
+        "Signals: BUY / SELL with TP & SL\n\n"
+        "Use the buttons below to control the bot.",
+        reply_markup=InlineKeyboardMarkup(kb),
+        parse_mode="Markdown"
+    )
+
+async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "📖 *COMMANDS*\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "/start — Main menu\n"
+        "/status — Bot status\n"
+        "/scan — Scan all pairs now\n"
+        "/pairs — Choose which pairs to scan\n"
+        "/stop — Stop auto scanning\n"
+        "/help — This message\n\n"
+        "📐 *STRATEGY*\n"
+        "• SMC market structure (H1 bias)\n"
+        "• ICT Order Blocks & Fair Value Gaps\n"
+        "• RSI mean reversion (< 38 buy, > 62 sell)\n"
+        "• ATR-based SL (1.5×) & TP (3.0×)\n"
+        "• Min 1:2 Risk-Reward",
+        parse_mode="Markdown"
+    )
+
+async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.message or (update.callback_query.message if update.callback_query else None)
+    if not msg: return
+    status_icon = "🟢 RUNNING" if state["scanning"] else "🔴 STOPPED"
+    pair_labels = [ALL_PAIRS[t]["label"] for t in state["active_pairs"] if t in ALL_PAIRS]
+    pairs_text  = "\n".join(f"  • {p}" for p in pair_labels) if pair_labels else "  None selected"
+    await msg.reply_text(
+        f"📊 *BOT STATUS*\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"Status:       {status_icon}\n"
+        f"Scan Interval: `{SCAN_SECS}s`\n"
+        f"Last Scan:    `{state['last_scan']}`\n"
+        f"Total Scans:  `{state['total_scans']}`\n"
+        f"Signals Sent: `{state['signals_sent']}`\n\n"
+        f"*Active Pairs ({len(state['active_pairs'])}):\n*"
+        f"{pairs_text}",
+        parse_mode="Markdown"
+    )
+
+async def cmd_scan(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.message or (update.callback_query.message if update.callback_query else None)
+    if not msg: return
+    if not state["active_pairs"]:
+        await msg.reply_text("⚠️ No pairs selected. Use /pairs to choose.")
+        return
+    await msg.reply_text(
+        f"🔍 Scanning {len(state['active_pairs'])} pairs... please wait."
+    )
+    found = 0
+    for ticker in state["active_pairs"]:
+        try:
+            sig = generate_signal(ticker)
+            if sig:
+                found += 1
+                state["signals_sent"] += 1
+                await msg.reply_text(format_signal(sig), parse_mode="Markdown")
+                await asyncio.sleep(0.5)
+        except Exception as e:
+            log.error(f"Manual scan error [{ticker}]: {e}")
+    state["last_scan"]   = datetime.now().strftime("%H:%M:%S")
+    state["total_scans"] += 1
+    if found == 0:
+        await msg.reply_text(
+            "📭 *No signals found right now.*\n"
+            "_Market conditions don't meet strategy criteria._",
+            parse_mode="Markdown"
+        )
+
+async def cmd_pairs(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.message or (update.callback_query.message if update.callback_query else None)
+    if not msg: return
+    await _show_pairs_menu(msg)
+
+async def _show_pairs_menu(msg):
+    kb = []
+    row = []
+    for i, (ticker, info) in enumerate(ALL_PAIRS.items()):
+        is_on = ticker in state["active_pairs"]
+        label = f"{'✅' if is_on else '⬜'} {info['emoji']} {info['label']}"
+        row.append(InlineKeyboardButton(label, callback_data=f"toggle_{ticker}"))
+        if len(row) == 2:
+            kb.append(row); row = []
+    if row: kb.append(row)
+    kb.append([
+        InlineKeyboardButton("✅ Select All",   callback_data="pairs_all"),
+        InlineKeyboardButton("❌ Clear All",    callback_data="pairs_none"),
+    ])
+    kb.append([InlineKeyboardButton("🔙 Back", callback_data="main_menu")])
+    await msg.reply_text(
+        "⚙️ *SELECT PAIRS TO SCAN*\n"
+        "Tap a pair to toggle it on/off:",
+        reply_markup=InlineKeyboardMarkup(kb),
+        parse_mode="Markdown"
+    )
+
+async def cmd_stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    state["scanning"] = False
+    await update.message.reply_text("⏹ Auto scanning *stopped*.", parse_mode="Markdown")
+
+# ═══════════════════════════════════════════════════════════
+#  BUTTON CALLBACKS
+# ═══════════════════════════════════════════════════════════
+async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q    = update.callback_query
+    data = q.data
+    await q.answer()
+
+    if data == "scan_on":
+        state["scanning"] = True
+        await q.message.reply_text(
+            f"▶️ Auto scanning *started*.\n"
+            f"Scanning every `{SCAN_SECS}` seconds.\n"
+            f"Pairs: `{len(state['active_pairs'])}` active.",
+            parse_mode="Markdown"
+        )
+
+    elif data == "scan_off":
+        state["scanning"] = False
+        await q.message.reply_text("⏹ Auto scanning *stopped*.", parse_mode="Markdown")
+
+    elif data == "scan_now":
+        await cmd_scan(update, ctx)
+
+    elif data == "status":
+        await cmd_status(update, ctx)
+
+    elif data == "pairs_menu":
+        await _show_pairs_menu(q.message)
+
+    elif data == "pairs_all":
+        state["active_pairs"] = list(ALL_PAIRS.keys())
+        await q.message.reply_text(
+            f"✅ All {len(ALL_PAIRS)} pairs selected.",
+            parse_mode="Markdown"
+        )
+
+    elif data == "pairs_none":
+        state["active_pairs"] = []
+        await q.message.reply_text("❌ All pairs cleared.")
+
+    elif data.startswith("toggle_"):
+        ticker = data[7:]
+        if ticker in state["active_pairs"]:
+            state["active_pairs"].remove(ticker)
+            label = ALL_PAIRS.get(ticker, {}).get("label", ticker)
+            await q.message.reply_text(f"⬜ Removed: `{label}`", parse_mode="Markdown")
+        else:
+            state["active_pairs"].append(ticker)
+            label = ALL_PAIRS.get(ticker, {}).get("label", ticker)
+            await q.message.reply_text(f"✅ Added: `{label}`", parse_mode="Markdown")
+
+    elif data == "main_menu":
+        await cmd_start(update, ctx)
+
+# ═══════════════════════════════════════════════════════════
+#  MAIN
+# ═══════════════════════════════════════════════════════════
+def main():
+    global _app_ref
+
+    if TOKEN == "YOUR_BOT_TOKEN_HERE":
+        print("❌ ERROR: Set your TELEGRAM_TOKEN in the script or as env var.")
+        return
+
+    app = Application.builder().token(TOKEN).build()
+    _app_ref = app
+
+    app.add_handler(CommandHandler("start",  cmd_start))
+    app.add_handler(CommandHandler("help",   cmd_help))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("scan",   cmd_scan))
+    app.add_handler(CommandHandler("pairs",  cmd_pairs))
+    app.add_handler(CommandHandler("stop",   cmd_stop))
+    app.add_handler(CallbackQueryHandler(on_button))
+
+    # Start background scanner in separate thread
+    t = threading.Thread(target=_scanner_thread, daemon=True)
+    t.start()
+
+    print("✅ Bot is running. Open Telegram and send /start")
+    print(f"   Scan interval: {SCAN_SECS}s | Pairs: {len(state['active_pairs'])} active")
+    app.run_polling(drop_pending_updates=True)
+
+if __name__ == "__main__":
+    main()
